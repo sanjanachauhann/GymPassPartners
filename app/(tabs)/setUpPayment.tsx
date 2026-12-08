@@ -46,41 +46,134 @@ const EMPTY_FORM: FormDetails = {
   panNumber: "",
 };
 
+// function getStatusDisplay(status: string) {
+//   switch (status.toUpperCase()) {
+//     case "ACTIVE":
+//       return {
+//         title: "Account active",
+//         description: "Cashfree reports this vendor as active.",
+//         color: GREEN,
+//         icon: "checkmark-circle" as const,
+//       };
+
+//     case "BLOCKED":
+//       return {
+//         title: "Account blocked",
+//         description:
+//           "Cashfree reports this vendor as blocked. Contact support if you need assistance.",
+//         color: "#ff6868",
+//         icon: "alert-circle" as const,
+//       };
+
+//     case "DELETED":
+//       return {
+//         title: "Account deleted",
+//         description: "Cashfree reports this vendor as deleted.",
+//         color: "#999999",
+//         icon: "trash-outline" as const,
+//       };
+
+//     default:
+//       return {
+//         title: status || "Status unavailable",
+//         description:
+//           "This is the status returned by Cashfree. Contact support if you need help interpreting it.",
+//         color: "#ffbd59",
+//         icon: "time-outline" as const,
+//       };
+//   }
+// }
 function getStatusDisplay(status: string) {
+  const make = (
+    title: string,
+    description: string,
+    color: string,
+    icon:
+      | "checkmark-circle"
+      | "time-outline"
+      | "alert-circle"
+      | "trash-outline",
+  ) => ({ title, description, color, icon });
+
+  const AMBER = "#ffbd59";
+  const RED = "#ff6868";
+
   switch (status.toUpperCase()) {
     case "ACTIVE":
-      return {
-        title: "Account active",
-        description: "Cashfree reports this vendor as active.",
-        color: GREEN,
-        icon: "checkmark-circle" as const,
-      };
+      return make(
+        "Ready for payouts",
+        "Your bank account is verified.",
+        GREEN,
+        "checkmark-circle",
+      );
+
+    case "IN_BENE_CREATION":
+    case "IN_BANK_VALIDATION":
+      return make(
+        "Verifying your bank account",
+        "No action needed right now. Please check back in a little while.",
+        AMBER,
+        "time-outline",
+      );
+
+    case "IN_REVIEW":
+      return make(
+        "Documents under review",
+        "No action needed right now. We're waiting for verification to finish.",
+        AMBER,
+        "time-outline",
+      );
+
+    case "BENE_CREATION_FAILED":
+    case "BANK_VALIDATION_FAILED":
+      return make(
+        "Bank verification failed",
+        "Tap Edit, check your account number and IFSC, and submit again.",
+        RED,
+        "alert-circle",
+      );
+
+    case "ACTION_REQUIRED":
+    case "DOCUMENTS_NOT_SHARED":
+      return make(
+        "More information needed",
+        "Please contact support to complete your verification.",
+        AMBER,
+        "alert-circle",
+      );
+
+    case "ON_HOLD":
+      return make(
+        "Account on hold",
+        "Please contact support to resolve this.",
+        AMBER,
+        "alert-circle",
+      );
 
     case "BLOCKED":
-      return {
-        title: "Account blocked",
-        description:
-          "Cashfree reports this vendor as blocked. Contact support if you need assistance.",
-        color: "#ff6868",
-        icon: "alert-circle" as const,
-      };
+    case "REJECTED":
+      return make(
+        "Account not approved",
+        "Payouts are unavailable. Please contact support.",
+        RED,
+        "alert-circle",
+      );
 
     case "DELETED":
-      return {
-        title: "Account deleted",
-        description: "Cashfree reports this vendor as deleted.",
-        color: "#999999",
-        icon: "trash-outline" as const,
-      };
+      return make(
+        "Account removed",
+        "Submit your bank details to set up payouts again.",
+        "#999999",
+        "trash-outline",
+      );
 
     default:
-      return {
-        title: status || "Status unavailable",
-        description:
-          "This is the status returned by Cashfree. Contact support if you need help interpreting it.",
-        color: "#ffbd59",
-        icon: "time-outline" as const,
-      };
+      return make(
+        "Status being checked",
+        "Please check back later, or contact support if this continues.",
+        AMBER,
+        "time-outline",
+      );
   }
 }
 
@@ -501,16 +594,6 @@ export default function SetUpPayment() {
                 }}
               >
                 {statusInfo.description}
-              </Text>
-
-              <Text
-                style={{
-                  color: "#777",
-                  fontSize: 11,
-                  marginTop: 8,
-                }}
-              >
-                Cashfree status: {status}
               </Text>
             </View>
           </View>
