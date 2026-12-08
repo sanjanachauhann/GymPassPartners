@@ -1,0 +1,499 @@
+diff --git a/backend/controllers/passCheckoutController.js b/backend/controllers/passCheckoutController.js
+new file mode 100644
+index 0000000..85fd439
+--- /dev/null
++++ b/backend/controllers/passCheckoutController.js
+@@ -0,0 +1,146 @@
++import mongoose from "mongoose";
++import Gym from "../models/Gym.js";
++import Payment from "../models/Payment.js";
++import User from "../models/User.js";
++import * as cashfreeService from "../services/cashfreeService.js";
++import {
++  PASS_DAYS,
++  calculateSplit,
++  issuePassForOrder,
++} from "../services/passPurchaseService.js";
++
++// Step 1 - member taps "Pay" for a pass at a gym.
++// The client only sends WHICH gym and WHICH pass. The price, the vendor and the
++// split all come from our database, so none of it can be tampered with.
++export const createPassOrder = async (req, res) => {
++  try {
++    const { gymId, passType } = req.body;
++
++    if (!mongoose.isValidObjectId(gymId) || !PASS_DAYS[passType]) {
++      return res
++        .status(400)
++        .json({ success: false, message: "Choose a valid gym and pass." });
++    }
++
++    const [gym, member] = await Promise.all([
++      Gym.findById(gymId),
++      User.findById(req.user.id),
++    ]);
++
++    if (!gym || !member) {
++      return res
++        .status(404)
++        .json({ success: false, message: "Gym or account not found." });
++    }
++
++    const price = Number(gym.passes?.[passType]);
++
++    if (!Number.isFinite(price) || price <= 0) {
++      return res.status(400).json({
++        success: false,
++        message: "This pass is not available at this gym.",
++      });
++    }
++
++    if (!gym.cashfreeVendorId || gym.payoutAccountStatus !== "ACTIVE") {
++      return res.status(409).json({
++        success: false,
++        message: "This gym can't accept payments yet.",
++      });
++    }
++
++    if (!member.phone) {
++      return res.status(400).json({
++        success: false,
++        message: "Add a phone number to your profile to pay.",
++      });
++    }
++
++    const { platformFee, vendorAmount } = calculateSplit(price);
++    const orderId = `pass_${Date.now()}_${String(member._id).slice(-6)}`;
++
++    const order = await cashfreeService.createOrder({
++      orderId,
++      amount: price,
++      customerId: String(member._id),
++      customerName: member.name || "GymPass member",
++      customerEmail: member.email || "member@gympass.app",
++      customerPhone: member.phone,
++      // Gym's Cashfree vendor receives vendorAmount; the rest stays with us.
++      orderSplits: [{ vendor_id: gym.cashfreeVendorId, amount: vendorAmount }],
++      notifyUrl: process.env.CASHFREE_WEBHOOK_URL,
++    });
++
++    await Payment.create({
++      orderId,
++      amount: price,
++      status: "PENDING",
++      purpose: "PASS_PURCHASE",
++      memberId: member._id,
++      gymId: gym._id,
++      passType,
++      vendorId: gym.cashfreeVendorId,
++      vendorAmount,
++      platformFee,
++    });
++
++    return res.json({
++      success: true,
++      order: {
++        orderId,
++        paymentSessionId: order.payment_session_id,
++        amount: price,
++        gymName: gym.gymName,
++      },
++    });
++  } catch (error) {
++    console.log(
++      "Create pass order error:",
++      error?.response?.data || error?.message,
++    );
++
++    return res.status(500).json({
++      success: false,
++      message: error?.response?.data?.message || "Could not start payment.",
++    });
++  }
++};
++
++// Step 3 - app calls this after the Cashfree screen closes. We never trust the
++// app's word that it paid: we ask Cashfree, and only then issue the pass.
++export const verifyPassPayment = async (req, res) => {
++  try {
++    const { orderId } = req.body;
++
++    const payment = await Payment.findOne({
++      orderId,
++      purpose: "PASS_PURCHASE",
++      memberId: req.user.id,
++    });
++
++    if (!payment) {
++      return res
++        .status(404)
++        .json({ success: false, message: "Order not found." });
++    }
++
++    const order = await cashfreeService.fetchOrder(orderId);
++
++    if (order.order_status !== "PAID") {
++      return res.json({ success: false, status: order.order_status });
++    }
++
++    const pass = await issuePassForOrder(orderId);
++
++    return res.json({ success: true, status: "PAID", pass });
++  } catch (error) {
++    console.log(
++      "Verify pass payment error:",
++      error?.response?.data || error?.message,
++    );
++
++    return res
++      .status(500)
++      .json({ success: false, message: "Could not verify payment." });
++  }
++};
+diff --git a/backend/controllers/paymentController.js b/backend/controllers/paymentController.js
+index be3faff..d58d40f 100644
+--- a/backend/controllers/paymentController.js
++++ b/backend/controllers/paymentController.js
+@@ -1,5 +1,7 @@
++import crypto from "node:crypto";
+ import Payment from "../models/Payment.js";
+ import * as cashfreeService from "../services/cashfreeService.js";
++import { issuePassForOrder } from "../services/passPurchaseService.js";
+ 
+ // export const createOrder = async (req, res) => {
+ //   try {
+@@ -113,18 +115,52 @@ export const verifyPayment = async (req, res) => {
+   }
+ };
+ 
++// Cashfree signs the RAW request body, so this handler must be mounted with
++// express.raw() (see server.js), not express.json().
++const isValidWebhookSignature = (rawBody, headers) => {
++  const timestamp = headers["x-webhook-timestamp"];
++  const received = headers["x-webhook-signature"];
++
++  if (!timestamp || !received || !process.env.CASHFREE_CLIENT_SECRET) {
++    return false;
++  }
++
++  const expected = crypto
++    .createHmac("sha256", process.env.CASHFREE_CLIENT_SECRET)
++    .update(timestamp + rawBody)
++    .digest("base64");
++
++  const a = Buffer.from(expected);
++  const b = Buffer.from(received);
++
++  return a.length === b.length && crypto.timingSafeEqual(a, b);
++};
++
+ export const handleWebhook = async (req, res) => {
+   try {
+-    const { data } = req.body;
++    const rawBody = req.body.toString("utf8");
++
++    if (!isValidWebhookSignature(rawBody, req.headers)) {
++      return res.sendStatus(401);
++    }
++
++    const { data } = JSON.parse(rawBody);
+     const orderId = data?.order?.order_id;
+     const status = data?.payment?.payment_status;
+ 
+-    if (orderId) {
++    if (orderId && status === "SUCCESS") {
++      await Payment.findOneAndUpdate({ orderId }, { status: "PAID" });
++      // Pass purchases: this is what actually issues the pass, even if the
++      // member closed the app before it could call /verify.
++      await issuePassForOrder(orderId);
++    } else if (orderId && status === "FAILED") {
++      // Never overwrite an order that already succeeded.
+       await Payment.findOneAndUpdate(
+-        { orderId },
+-        { status: status === "SUCCESS" ? "PAID" : "FAILED" },
++        { orderId, status: { $ne: "PAID" } },
++        { status: "FAILED" },
+       );
+     }
++
+     res.sendStatus(200);
+   } catch (err) {
+     console.log(err.message);
+diff --git a/backend/models/Pass.js b/backend/models/Pass.js
+index 599fef1..6c40d75 100644
+--- a/backend/models/Pass.js
++++ b/backend/models/Pass.js
+@@ -121,6 +121,14 @@ const passSchema = new mongoose.Schema(
+       enum: ["ACTIVE", "EXPIRED", "CANCELLED"],
+       default: "ACTIVE",
+     },
++
++    // Flags the existing /active, /scan and expiry code already read.
++    active: { type: Boolean, default: true },
++    isActive: { type: Boolean, default: true },
++
++    // Cashfree order that paid for this pass. The unique index guarantees one
++    // pass per payment, even if the webhook and the app both try to issue it.
++    orderId: { type: String, unique: true, sparse: true },
+   },
+   {
+     timestamps: true,
+diff --git a/backend/models/Payment.js b/backend/models/Payment.js
+index 98d7600..67ca470 100644
+--- a/backend/models/Payment.js
++++ b/backend/models/Payment.js
+@@ -5,7 +5,18 @@ const paymentSchema = new mongoose.Schema(
+     orderId: { type: String, required: true, unique: true },
+     amount: { type: Number, required: true },
+     status: { type: String, default: "PENDING" },
++    // REGISTRATION_FEE (partner pays us) | PASS_PURCHASE (member pays a gym)
+     purpose: { type: String, default: "REGISTRATION_FEE" },
++
++    // Only used for PASS_PURCHASE. Stored server-side so the pass that gets
++    // issued is always the one that was paid for, never what the client claims.
++    memberId: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
++    gymId: { type: mongoose.Schema.Types.ObjectId, ref: "gyms" },
++    passType: { type: String },
++    vendorId: { type: String },
++    vendorAmount: { type: Number },
++    platformFee: { type: Number },
++    passId: { type: mongoose.Schema.Types.ObjectId, ref: "Pass" },
+   },
+   { timestamps: true },
+ );
+diff --git a/backend/routes/pass.js b/backend/routes/pass.js
+index 58e3c01..2a61c1c 100644
+--- a/backend/routes/pass.js
++++ b/backend/routes/pass.js
+@@ -105,61 +105,14 @@ const resolveGym = async ({ gymId, gymName }) => {
+   });
+ };
+ 
+-// BUY PASS
+-router.post("/buy", authMiddleware, async (req, res) => {
+-  try {
+-    console.log("/buy...");
+-    const { gymId, gymName, passType } = req.body;
+-    const price = toInteger(req.body.price);
+-    const normalizedPassType = normalizePassType(passType);
+-    const duration = normalizedPassType
+-      ? passDurations[normalizedPassType]
+-      : null;
+-
+-    if (!price || !duration) {
+-      return res.status(400).json({
+-        message: "Valid price and pass duration are required",
+-      });
+-    }
+-
+-    const gym = await resolveGym({ gymId, gymName });
+-
+-    if (!gym) {
+-      return res.status(404).json({
+-        message: "Gym not found",
+-      });
+-    }
+-
+-    const expiry = buildExpiryDate(duration);
+-
+-    const pass = await Pass.create({
+-      memberId: req.user.id,
+-
+-      gymId: gym._id,
+-
+-      gymName: gym.gymName,
+-
+-      price,
+-
+-      duration,
+-
+-      passType: normalizedPassType,
+-
+-      expiryDate: expiry,
+-
+-      active: true,
+-
+-      isActive: true,
+-    });
+-
+-    res.json(pass);
+-  } catch (error) {
+-    console.log(error);
+-
+-    res.status(500).json({
+-      message: "Server error",
+-    });
+-  }
++// BUY PASS - disabled. This route used to create a pass with no payment and
++// trusted the price sent by the app. Passes are now only issued after Cashfree
++// confirms payment: POST /api/payment/cashfree/pass/create-order, then
++// POST /api/payment/cashfree/pass/verify (and the webhook).
++router.post("/buy", authMiddleware, (_req, res) => {
++  res.status(410).json({
++    message: "Passes must be purchased through checkout.",
++  });
+ });
+ 
+ // GET ACTIVE PASSES
+diff --git a/backend/routes/paymentRoutes.js b/backend/routes/paymentRoutes.js
+index 6aa79b1..21ff0e1 100644
+--- a/backend/routes/paymentRoutes.js
++++ b/backend/routes/paymentRoutes.js
+@@ -1,11 +1,27 @@
+ import express from "express";
++import * as passCheckoutController from "../controllers/passCheckoutController.js";
+ import * as paymentController from "../controllers/paymentController.js";
++import authMiddleware from "../middleware/authMiddleware.js";
+ 
+ const router = express.Router();
+ 
++// Partner registration fee
+ router.post("/cashfree/create-order", paymentController.createOrder);
+-
+ router.post("/cashfree/verify", paymentController.verifyPayment);
+-router.post("/cashfree/webhook", paymentController.handleWebhook);
++
++// Member buys a pass (money is split to the gym's Cashfree vendor)
++router.post(
++  "/cashfree/pass/create-order",
++  authMiddleware,
++  passCheckoutController.createPassOrder,
++);
++router.post(
++  "/cashfree/pass/verify",
++  authMiddleware,
++  passCheckoutController.verifyPassPayment,
++);
++
++// NOTE: the Cashfree webhook is mounted in server.js with express.raw(),
++// because the signature is computed over the raw request body.
+ 
+ export default router;
+diff --git a/backend/server.js b/backend/server.js
+index daab174..4f9841a 100644
+--- a/backend/server.js
++++ b/backend/server.js
+@@ -5,6 +5,7 @@ import mongoose from "mongoose";
+ import { webcrypto } from "node:crypto";
+ import path from "node:path";
+ import { fileURLToPath } from "node:url";
++import { handleWebhook } from "./controllers/paymentController.js";
+ import authRoutes from "./routes/auth.js";
+ import gymPartnerRequestRoutes from "./routes/gymPartnerRequest.js";
+ import gymRoutes from "./routes/gymRoutes.js";
+@@ -47,6 +48,14 @@ const PORT = process.env.EXPO_PUBLIC_PORT || 5001;
+ const MONGO_URI = process.env.MONGO_URI;
+ 
+ app.use(cors());
++
++// Must come BEFORE express.json(): Cashfree signs the raw body.
++app.post(
++  "/api/payment/cashfree/webhook",
++  express.raw({ type: "*/*" }),
++  handleWebhook,
++);
++
+ app.use(express.json());
+ 
+ app.get("/", (_req, res) => {
+diff --git a/backend/services/cashfreeService.js b/backend/services/cashfreeService.js
+index 283132a..9710c42 100644
+--- a/backend/services/cashfreeService.js
++++ b/backend/services/cashfreeService.js
+@@ -37,6 +37,9 @@ export const createOrder = async ({
+   customerName,
+   customerEmail,
+   customerPhone,
++  customerId,
++  orderSplits, // [{ vendor_id, amount }] - Easy Split: money routed to the vendor
++  notifyUrl, // HTTPS server-to-server webhook URL for this order
+ }) => {
+   const { data } = await axios.post(
+     `${CASHFREE_BASE_URL}/orders`,
+@@ -46,11 +49,14 @@ export const createOrder = async ({
+       order_currency: "INR",
+ 
+       customer_details: {
+-        customer_id: String(customerPhone),
++        customer_id: String(customerId || customerPhone),
+         customer_name: customerName,
+         customer_email: customerEmail,
+         customer_phone: String(customerPhone),
+       },
++
++      ...(orderSplits?.length && { order_splits: orderSplits }),
++      ...(notifyUrl && { order_meta: { notify_url: notifyUrl } }),
+     },
+     {
+       headers: getCashfreeHeaders(),
+diff --git a/backend/services/passPurchaseService.js b/backend/services/passPurchaseService.js
+new file mode 100644
+index 0000000..320572d
+--- /dev/null
++++ b/backend/services/passPurchaseService.js
+@@ -0,0 +1,65 @@
++import Gym from "../models/Gym.js";
++import Pass from "../models/Pass.js";
++import Payment from "../models/Payment.js";
++
++export const PASS_DAYS = { daily: 1, weekly: 7, monthly: 30, yearly: 365 };
++
++const roundMoney = (value) => Math.round(value * 100) / 100;
++
++// Splits a pass price between the gym (vendor) and the platform.
++// PLATFORM_FEE_PERCENT defaults to 0, i.e. the gym receives the full amount.
++export const calculateSplit = (price) => {
++  const feePercent = Number(process.env.PLATFORM_FEE_PERCENT || 0);
++  const platformFee = roundMoney((price * feePercent) / 100);
++  const vendorAmount = roundMoney(price - platformFee);
++
++  return { platformFee, vendorAmount };
++};
++
++// Called once Cashfree confirms the order is PAID. Safe to call any number of
++// times (webhook retries, app verify call, both at once): it always returns the
++// same single pass for the order.
++export const issuePassForOrder = async (orderId) => {
++  const payment = await Payment.findOne({ orderId });
++
++  if (!payment || payment.purpose !== "PASS_PURCHASE") {
++    return null;
++  }
++
++  const existing = await Pass.findOne({ orderId });
++
++  if (existing) {
++    return existing;
++  }
++
++  await Payment.updateOne({ orderId }, { status: "PAID" });
++
++  const gym = await Gym.findById(payment.gymId);
++
++  const expiryDate = new Date();
++  expiryDate.setDate(expiryDate.getDate() + PASS_DAYS[payment.passType]);
++
++  try {
++    const pass = await Pass.create({
++      memberId: payment.memberId,
++      gymId: payment.gymId,
++      gymName: gym?.gymName || "Gym",
++      passType: payment.passType,
++      validityDays: PASS_DAYS[payment.passType],
++      price: payment.amount,
++      expiryDate,
++      orderId,
++    });
++
++    await Payment.updateOne({ orderId }, { passId: pass._id });
++
++    return pass;
++  } catch (error) {
++    // Another request issued the pass a split second earlier.
++    if (error?.code === 11000) {
++      return Pass.findOne({ orderId });
++    }
++
++    throw error;
++  }
++};
